@@ -1,6 +1,6 @@
 # Realtime Azure Web PubSub
 
-Phase 06 of the real-time order tracking educational series explores Azure Web PubSub, a managed WebSocket service. The backend creates and advances orders through ordinary HTTP endpoints and issues short-lived client access URLs for order-specific groups.
+Phase 06 of the real-time order tracking educational series explores Azure Web PubSub, a managed WebSocket service. The backend creates and advances orders through ordinary HTTP endpoints and issues short-lived client access URLs for order-specific groups. Each status change is published to its matching group.
 
 ## Backend
 
@@ -14,7 +14,7 @@ dotnet run --project apps/backend/OrderTracker.csproj --launch-profile http
 curl http://localhost:5066/health
 ```
 
-Open the repository root in VS Code and select **Backend: Debug API** to build and debug using the C# extension.
+Open the repository root in VS Code and select **Backend: Debug API** to build and debug using the C# extension. [Swagger UI](http://localhost:5066/swagger) and [OpenAPI JSON](http://localhost:5066/openapi/v1.json) are available in Development and Staging.
 
 ## Order endpoints
 
@@ -22,7 +22,7 @@ Open the repository root in VS Code and select **Backend: Debug API** to build a
 |---|---|---|
 | POST | `/orders` | Create an order at Placed, version 0. |
 | GET | `/orders/{id}` | Retrieve its current snapshot. |
-| POST | `/orders/{id}/advance` | Advance the lifecycle and increment the version. |
+| POST | `/orders/{id}/advance` | Advance the lifecycle, increment the version and publish the updated snapshot. |
 | POST | `/orders/{id}/negotiate` | Issue a client access URL valid for up to five minutes for the order group. |
 
 Orders progress through Placed, Preparing, OnTheWay and Delivered. A delivered order remains unchanged when advanced.
@@ -37,9 +37,9 @@ Set the service endpoint and hub using environment variables or application conf
 | `WebPubSub__Hub` | Hub name; defaults to `orders`. |
 | `WebPubSub__ManagedIdentityClientId` | Optional user-assigned managed identity client ID; leave blank for the default credential chain. |
 
-The backend uses `DefaultAzureCredential` from Azure Identity. For local cloud access, sign in with an authorized developer identity (such as Azure CLI); in Azure, assign an identity to the hosting application. The identity needs the Web PubSub data actions for generating client tokens and connecting clients. The built-in Web PubSub Service Owner role includes them; a custom resource-scoped role can restrict permissions further. See [managed identity authorization](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-authorize-from-managed-identity).
+The backend uses `DefaultAzureCredential` from Azure Identity. For local cloud access, sign in with an authorized developer identity (such as Azure CLI); in Azure, assign an identity to the hosting application. The identity needs the Web PubSub data actions for generating client tokens, connecting clients and publishing group messages. The built-in Web PubSub Service Owner role includes them; a custom resource-scoped role can restrict permissions further. See [managed identity authorization](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-authorize-from-managed-identity).
 
-The in-memory order endpoints work locally with the service endpoint left blank; negotiation returns HTTP 503 until Web PubSub is configured. Requests for unknown orders return HTTP 404.
+When the service endpoint is blank, the local logging publisher records each order change, including its group, version and status. Negotiation returns HTTP 503 until Web PubSub is configured. Requests for unknown orders return HTTP 404.
 
 ## Negotiation
 
@@ -47,4 +47,58 @@ For an existing order, the SDK requests a token with a maximum lifetime of five 
 
 Treat the client access URL as a bearer credential. Keep it out of application logs and refresh it when reconnecting. The sample validates that the order exists; production applications should authenticate callers and authorize access to each order before issuing a token. See [client access URL generation](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-generate-client-access-url).
 
-Broadcasting status updates to managed groups and configuring Azure infrastructure are subsequent steps.
+## Publishing
+
+A successful advance updates the in-memory order and passes the new snapshot to the configured publisher. The managed publisher sends JSON to the matching group, for example `order:ORD-0001`.
+
+```json
+{
+  "type": "OrderStatusChanged",
+  "order": {
+    "id": "ORD-0001",
+    "status": "Preparing",
+    "updatedAt": "2026-12-25T12:01:00Z",
+    "version": 1
+  }
+}
+```
+
+The advance response contains the current order snapshot and an `X-Order-Publish-Status` header:
+
+| Value | Meaning |
+|---|---|
+| Published | The managed service accepted the group message. |
+| Logged | The local publisher recorded the change. |
+| Failed | The managed publish failed after the order state was committed. |
+| Unchanged | The order was already Delivered; no new message was needed. |
+
+The HTTP 200 snapshot remains the source of truth if notification fails. Retrieve the current order with GET to recover missed updates. Clients should compare versions because concurrent advances or reconnects can deliver snapshots out of order. Production durability would require a persistent store and an outbox or equivalent reliable publishing mechanism.
+
+Publisher logs include order ID, version, status or service status, and group. Token URLs and Azure exception payloads are excluded.
+
+## Verify the demo
+
+For local development without Azure, run the backend and open Swagger. Create an order, advance it, and observe the response header `Logged` and a matching local publish log. Advance the order through Delivered and confirm a subsequent advance returns `Unchanged`.
+
+With a configured Azure Web PubSub resource:
+
+1. Create an order in Swagger and copy its ID.
+2. In a separate terminal, run the Node.js watcher from the repository root:
+
+   ```bash
+   node scripts/watch-order.mjs ORD-0001
+   ```
+
+   Set `API_BASE_URL` for a different backend address. The script negotiates access internally, connects to the assigned group, reads the current snapshot and prints status changes without displaying the access URL.
+3. Advance the matching order in Swagger. The header should report Published and the watcher should show the updated version.
+4. Advance through Delivered; the watcher closes automatically.
+
+A simple WebSocket client receives the JSON message body. For the service's JSON subprotocol and additional client behavior, see [Azure Web PubSub message protocol](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/reference-json-webpubsub-subprotocol).
+
+## Backend tests
+
+```bash
+dotnet test apps/backend/OrderTracker.sln
+```
+
+The xUnit suite checks the order lifecycle, safe group naming, group isolation, actual SDK publish request JSON with an intercepted HTTP transport, publish failures, offline mode and environment-specific Swagger documentation. Live broker delivery requires a configured Azure resource.
