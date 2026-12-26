@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Azure.Identity;
 using Azure.Messaging.WebPubSub;
+using Azure.Monitor.OpenTelemetry.AspNetCore;
 using Microsoft.Extensions.Options;
 using OrderTracker.Contracts.Health;
 using OrderTracker.Endpoints.Orders;
@@ -12,6 +13,13 @@ using OrderTracker.Services.Orders;
 using OrderTracker.Services.WebPubSub;
 
 var builder = WebApplication.CreateBuilder(args);
+
+string? applicationInsightsConnectionString = builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"];
+if (!string.IsNullOrWhiteSpace(applicationInsightsConnectionString))
+{
+    builder.Services.AddOpenTelemetry().UseAzureMonitor(options =>
+        options.ConnectionString = applicationInsightsConnectionString);
+}
 
 builder.Services.AddSingleton<IOrderStore, InMemoryOrderStore>();
 builder.Services.ConfigureHttpJsonOptions(options =>

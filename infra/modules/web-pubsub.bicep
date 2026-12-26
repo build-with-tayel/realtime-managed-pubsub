@@ -11,6 +11,7 @@ param skuName string
 
 param hubName string
 param tags object
+param workspaceId string
 
 resource webPubSub 'Microsoft.SignalRService/webPubSub@2024-03-01' = {
   name: resourceName
@@ -38,6 +39,32 @@ resource hub 'Microsoft.SignalRService/webPubSub/hubs@2024-03-01' = {
     anonymousConnectPolicy: 'Deny'
     eventHandlers: []
     eventListeners: []
+  }
+}
+
+// Connectivity and messaging diagnostics avoid recording HTTP request URLs carrying access tokens.
+resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'webpubsub-diagnostics'
+  scope: webPubSub
+  properties: {
+    workspaceId: workspaceId
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [
+      {
+        category: 'ConnectivityLogs'
+        enabled: true
+      }
+      {
+        category: 'MessagingLogs'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: true
+      }
+    ]
   }
 }
 
