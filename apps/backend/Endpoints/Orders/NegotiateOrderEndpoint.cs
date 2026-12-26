@@ -15,7 +15,7 @@ public static class NegotiateOrderEndpoint
         endpoints.MapPost("/orders/{id}/negotiate", NegotiateOrder)
             .WithName("NegotiateOrder")
             .WithSummary("Negotiate access to an order")
-            .WithDescription("Returns a short-lived client access URL for the existing order's group. Treat the URL as a bearer credential.")
+            .WithDescription("Returns a client access URL with a maximum five-minute lifetime and initial membership of only the existing order's group. The client receives no group join or send roles. Treat the URL as a bearer credential; responses use Cache-Control: no-store.")
             .WithTags("Orders")
             .Produces<OrderAccessResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound)
