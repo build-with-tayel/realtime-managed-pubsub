@@ -46,6 +46,8 @@ sequenceDiagram
     Note over App,Broker: Negotiate a new URL on reconnect. Close at delivery.
 ```
 
+Read the [architecture decision record](docs/adr-001-use-managed-web-pubsub.md).
+
 ## Backend
 
 Requires .NET SDK 11.0.101 or a compatible patch version.
@@ -89,7 +91,7 @@ When the service endpoint is blank, the local logging publisher records each ord
 
 For an existing order, the SDK requests a token with a maximum lifetime of five minutes and initial membership of exactly `order:{id}`. The client receives no roles granting group joins or group publishing. The response carries the URL, group and maximum requested lifetime in seconds (`maxLifetimeSeconds`); the Azure SDK can round the lifetime down to whole minutes. It uses `Cache-Control: no-store`.
 
-Treat the client access URL as a bearer credential. Keep it out of application logs and refresh it when reconnecting. The sample validates that the order exists; production applications should authenticate callers and authorize access to each order before issuing a token. See [client access URL generation](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-generate-client-access-url).
+Treat the client access URL as a bearer credential. Keep it out of application logs and refresh it when reconnecting. The sample validates that the order exists. Production applications should authenticate callers and authorize access to each order before issuing a token. See [client access URL generation](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-generate-client-access-url).
 
 ## Publishing
 
@@ -122,9 +124,21 @@ Publisher logs include order ID, version, status or service status, and group. T
 
 ## Verify the demo
 
-For local development without Azure, run the backend and open Swagger. Create an order, advance it, and observe the response header `Logged` and a matching local publish log. Advance the order through Delivered and confirm a subsequent advance returns `Unchanged`.
+### Local demo (without Azure)
 
-With a configured Azure Web PubSub resource:
+1. Start the API without a Web PubSub endpoint and open Swagger. Start the mobile app using the local API URL.
+2. Create an order in the app. The card shows Placed, version 0, and the connection badge reports the unavailable managed service while negotiation retries.
+3. Advance the order through Swagger. The HTTP response returns the new snapshot with the header `X-Order-Publish-Status: Logged`, and the backend logs the matching order group and version.
+4. Check the latest state through `GET /orders/{id}`. Advance to Delivered and execute one extra advance to observe `Unchanged`.
+5. Run the mobile client smoke script to exercise versioned events, renewed tokens, reconnect and delivery cleanup with a simulated broker.
+
+### Managed demo (with Azure)
+
+Use an already configured Web PubSub resource and an authorized identity, or intentionally provision the documented infrastructure. Set `WebPubSub__Endpoint` and `WebPubSub__Hub` before starting the backend locally, or use the deployed App Service URL. Configure the mobile API URL to match.
+
+Create two orders in the app, wait for their Connected badges, then advance one order through Swagger. Watch only the matching card update. Finish it and verify its Completed badge while the second remains connected. Finish the second order as well.
+
+### Inspect managed events from the terminal
 
 1. Create an order in Swagger and copy its ID.
 2. In a separate terminal, run the Node.js watcher from the repository root:
@@ -145,7 +159,7 @@ A simple WebSocket client receives the JSON message body. For the service's JSON
 dotnet test apps/backend/OrderTracker.sln
 ```
 
-The xUnit suite checks the order lifecycle, safe group naming, group isolation, actual SDK publish request JSON with an intercepted HTTP transport, publish failures, offline mode and environment-specific Swagger documentation. Live broker delivery requires a configured Azure resource.
+The xUnit suite checks the order lifecycle, safe group naming, group isolation, actual SDK publish and token request contracts with an intercepted HTTP transport, publish failures, scoped negotiation, offline mode and environment-specific Swagger documentation. Live broker delivery requires a configured Azure resource.
 
 ## Mobile
 
@@ -174,6 +188,28 @@ npm run smoke:client --prefix apps/mobile
 
 It checks matching order updates, ignored stale and unrelated messages, fresh token negotiation, reconnect snapshot recovery, delivery cleanup and the offline error state.
 
+## Trade-offs and comparison
+
+| Technique | Connection ownership in these demos | Subscription and event routing | Recovery responsibility |
+|---|---|---|---|
+| Short polling | Ordinary HTTP requests to the API | Requests per order, every two seconds | Poll again and compare versions |
+| Long polling | One held HTTP request per active order | Version-based wait endpoint | Reopen waits and handle timeout |
+| SSE | One HTTP event stream per active order on the API | Order-specific server event stream | Reconnect stream and apply newer versions |
+| Raw WebSockets | One app-hosted socket per active order | Application-defined subscription and JSON protocol | Application reconnect, subscribe and snapshot |
+| SignalR | One app-hosted logical connection per active mobile app | Typed hub methods and order groups | SignalR reconnect, rejoin and snapshot |
+| Azure Web PubSub | One managed broker socket per active order | Token-assigned groups and JSON messages | Fresh negotiation, reconnect and snapshot |
+
+With 1,000 clients tracking three orders each, the two-second short-polling example makes about 1,500 HTTP requests/second. The 25-second long-polling example has about 3,000 pending waits and approximately 120 idle completions/second. The raw WebSockets and Web PubSub examples each hold about 3,000 client sockets, while the SignalR example shares 1,000 logical connections across 3,000 group memberships. For Web PubSub, the connections live at the broker, so the API serves order commands, token negotiation and publish requests.
+
+- **Scaling:** Web PubSub manages connection capacity and group fan-out. The application still needs durable shared order state and reliable publishing when scaled across instances.
+- **Delivery:** The managed service accepting a group message does not prove every client received it. This app recovers the latest snapshot after reconnecting and ignores older or duplicate versions.
+- **Protocol:** The demo uses standard WebSocket JSON messages. Web PubSub also offers service-specific subprotocols for richer client behavior. SignalR provides hub invocation and negotiated transports.
+- **Latency and availability:** The publish call adds a network hop to the managed service. API availability, broker availability and client networking all affect end-to-end updates.
+- **Vendor coupling:** Azure token generation, group delivery, RBAC and quotas are service-specific. The publisher and access-service interfaces isolate those dependencies from the order model and HTTP commands.
+- **Operational cost:** Connection capacity, broker output traffic, hosting and telemetry must be monitored. A durable outbox would be needed for reliable recovery from failed publishes.
+
+See [Web PubSub client protocols](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/concept-client-protocols), [Web PubSub group concepts](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/key-concepts) and [managed SignalR versus Web PubSub](https://learn.microsoft.com/en-us/azure/azure-signalr/signalr-resource-faq).
+
 ## Azure infrastructure
 
 `infra/main.bicep` is subscription scoped and defines separate resource groups and Web PubSub instances for dev, staging and prod through individual parameter files. Each environment includes a Linux App Service plan and web app, a system-assigned managed identity, Web PubSub, workspace-based Application Insights and Log Analytics. The Web PubSub module provisions one unit, the orders hub, Microsoft Entra authentication with local access keys disabled, and authenticated client access. It outputs the HTTPS service endpoint and hub name for the App Service configuration. The App Service uses .NET 11, Always On, HTTPS and the system-assigned identity through `AZURE_TOKEN_CREDENTIALS=ManagedIdentityCredential`. Persistent WebSocket connections terminate at Web PubSub.
@@ -201,7 +237,48 @@ See [Azure RBAC Web PubSub permissions](https://learn.microsoft.com/en-us/azure/
 
 Application Insights is connected to the backend through code-based Azure Monitor OpenTelemetry instrumentation enabled by the deployed `APPLICATIONINSIGHTS_CONNECTION_STRING` setting. Log Analytics retains telemetry for 30 days. The broker diagnostic setting collects connectivity logs, messaging logs and metrics. HTTP request logging on the broker is left disabled because client access URLs carry bearer tokens. See [Azure Web PubSub diagnostic categories](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-signalrservice-webpubsub-logs).
 
-The Free broker tier has no unit charge; the Basic B1 App Service plan and telemetry ingestion can incur charges even with a Free broker. Preview costs, quota and supported runtime availability before deployment.
+### Identity and token security
+
+Three identities have separate responsibilities:
+
+| Identity | Credential and scope |
+|---|---|
+| GitHub deployment identity | OIDC federation with control-plane permissions for provisioning and deployment. |
+| App Service runtime identity | Microsoft Entra token through its system-assigned managed identity, scoped to the Web PubSub resource by the custom role. |
+| Mobile client | Short-lived WebSocket bearer URL granting initial membership of only its order group. |
+
+Local broker access keys are disabled and anonymous connections are denied. The runtime identity can generate client tokens, authorize client connections and publish group messages. The mobile token has no group join or publish roles. The API derives group names from existing stored order IDs.
+
+The demo has no user authentication or per-user order ownership checks. Before exposing the endpoints publicly, authorize the authenticated caller for every relevant order operation, including negotiation. Token scope limits broker group membership and does not establish whether a human should be allowed to read an order.
+
+Treat the URL as a credential. Keep actual negotiation response bodies out of recordings, source control, logs and telemetry. The five-minute requested lifetime is an upper bound, and the client negotiates fresh access on reconnect. The OpenAPI example uses a redacted placeholder.
+
+### Pricing and cleanup
+
+The Free broker tier has no unit charge. The Basic B1 App Service plan, Application Insights and Log Analytics may still incur charges. Standard Web PubSub uses a paid unit and offers up to 1,000 connections per unit. Azure counts outbound data in 2 KB billing increments, including fan-out to receivers. For example, 10 KB sent to 20 recipients is about 200 KB outbound or 100 billed message units before other traffic. The Free tier includes 20 connections and 20,000 messages/day, so ten users with two active orders each can reach its connection limit.
+
+The three Free-tier environments use three of the five Free units allowed per subscription per region under the documented quota. Review availability, quota, actual usage and regional pricing before deployment. Sources: [Web PubSub pricing](https://azure.microsoft.com/en-us/pricing/details/web-pubsub/), [billing model](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/concept-billing-model), [service limits](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits#azure-web-pubsub-service-limits), [App Service costs](https://learn.microsoft.com/en-us/azure/app-service/overview-manage-costs).
+
+For local demos, stop Metro and the API with Ctrl+C. If a cloud demo was provisioned, stopping the app alone leaves the App Service plan, broker and monitoring resources allocated. After recording, verify the deployment name and subscription, inspect the deployment outputs, and remove the dedicated demo resources when they are no longer needed.
+
+```bash
+deployment_name='<your-subscription-deployment-name>'
+outputs=$(az deployment sub show --name "$deployment_name" --query properties.outputs -o json)
+resource_group=$(jq -er '.resourceGroupName.value' <<< "$outputs")
+role_assignment_id=$(jq -er '.publisherRoleAssignmentId.value' <<< "$outputs")
+role_definition_id=$(jq -er '.publisherRoleDefinitionId.value' <<< "$outputs")
+az resource list --resource-group "$resource_group" --output table
+```
+
+The following commands are destructive and intended only for the verified, disposable demo environment. Remove the resource-scoped assignment first, then the custom role definition, then the resource group. The group deletion asks for confirmation.
+
+```bash
+az role assignment delete --ids "$role_assignment_id"
+az role definition delete --name "${role_definition_id##*/}"
+az group delete --name "$resource_group"
+```
+
+Review cost reporting afterward, since Azure usage records can arrive after resource deletion.
 
 ## CI/CD
 
@@ -219,7 +296,7 @@ To prepare a future deployment, configure a separate GitHub environment for each
 
 The deployment identity needs permission to create the subscription-scoped resources and custom role definition, assign the role at the Web PubSub resource and deploy the App Service package. The runtime managed identity holds only the three data-plane permissions listed earlier. See [Azure GitHub OIDC authentication](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect).
 
-When intentionally enabled, the workflow verifies the configured .NET runtime against Azure's Linux runtime catalog, runs a subscription what-if, deploys infrastructure, builds mobile bundles against the deployed API URL, publishes and deploys the backend, then runs the managed smoke test. Role assignment propagation can delay negotiation; the managed smoke workflow retries negotiation for up to 30 minutes.
+To intentionally enable a target, restore its workflow entry point from `.yml.disabled` to `.yml` and set the repository opt-in variable after configuring the Azure identity. When intentionally enabled, the workflow verifies the configured .NET runtime against Azure's Linux runtime catalog, runs a subscription what-if, deploys infrastructure, builds mobile bundles against the deployed API URL, publishes and deploys the backend, then runs the managed smoke test. Role assignment propagation can delay negotiation; the managed smoke workflow retries negotiation for up to 30 minutes.
 
 ### Smoke verification
 
@@ -236,3 +313,23 @@ DEPLOY_ENVIRONMENT=staging PUBSUB_SMOKE_MODE=managed API_BASE_URL=https://<api-h
 ```
 
 The managed path verifies health, environment-specific documentation, two scoped client access URLs, two WebSocket subscriptions, group-specific events and the final stored snapshot. It reports sanitized outcomes without printing negotiated client URLs or tokens. The offline path checks HTTP state, logging publisher outcome and negotiation fallback. Live Azure what-if and managed delivery require an authorized Azure subscription.
+
+
+## Video recording
+
+| Scene | Show |
+|---|---|
+| Local setup | API terminal, Swagger and the iOS app. Create an order, show the offline broker message and the Logged outcome from an advance. |
+| Architecture | Show the API, managed broker and individual order groups. Explain the distinction between backend identity and client access token. |
+| Managed setup | With Azure configured, show the service and hub configuration with credentials hidden. |
+| Create | Two active mobile orders, each with its own Connected badge. |
+| Publish | Advance one order in Swagger and show only that order's progress update, the Published header and the matching publisher log. |
+| Recover | Run the mobile smoke script to demonstrate reconnect, fresh negotiation and recovery of a missed snapshot. |
+| Complete | Deliver both orders, show Completed badges and close the watcher. |
+| Trade-offs | Compare broker-owned connections with in-process SignalR and WebSockets. Explain free capacity, billable hosting and cleanup. |
+
+The managed recording scenes require live Azure access. The local UI, simulated broker smoke tests and intercepted SDK checks are available before provisioning.
+
+## License
+
+[MIT](LICENSE) © 2026 Ahmed Tayel.
