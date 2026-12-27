@@ -2,6 +2,21 @@
 
 Phase 06 of the real-time order tracking educational series explores Azure Web PubSub, a managed WebSocket service. The backend creates and advances orders through ordinary HTTP endpoints and issues short-lived client access URLs for order-specific groups. Each status change is published to its matching group.
 
+Managed publish/subscribe (Pub/Sub) services operate the broker infrastructure and route events from publishers to interested subscribers through topics, channels or groups. Azure Web PubSub, Ably and Pusher focus on live client messaging, while services such as Google Cloud Pub/Sub, AWS SNS and EventBridge support asynchronous service integration. Delivery guarantees, supported transports and retention policies vary by provider and product.
+
+## Real-time series
+
+Follow the same order-tracking demo across eight techniques.
+
+- [01 · Short polling](https://github.com/build-with-tayel/realtime-short-polling/blob/dev/README.md)
+- [02 · Long polling](https://github.com/build-with-tayel/realtime-long-polling/blob/dev/README.md)
+- [03 · Server-Sent Events](https://github.com/build-with-tayel/realtime-sse/blob/dev/README.md)
+- [04 · WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md)
+- [05 · SignalR](https://github.com/build-with-tayel/realtime-signalr/blob/dev/README.md)
+- **06 · Azure Web PubSub (current)**
+- [07 · gRPC streaming](https://github.com/build-with-tayel/realtime-gRPC/blob/dev/README.md)
+- [08 · WebTransport](https://github.com/build-with-tayel/realtime-web-transport/blob/dev/README.md)
+
 ## Architecture
 
 The API owns order state and authorization decisions. Azure Web PubSub manages persistent client connections and routes published messages to groups. The mobile client connects directly to the managed broker using a short-lived URL issued by the API.
@@ -190,6 +205,28 @@ It checks matching order updates, ignored stale and unrelated messages, fresh to
 
 ## Trade-offs and comparison
 
+### Pros
+
+| Advantage | What it means |
+|---|---|
+| Reduced infrastructure management | The provider operates the broker, manages service updates and offers availability and failover capabilities. Teams spend less time maintaining WebSocket servers, broker clusters and connection-routing infrastructure. |
+| Horizontal scaling and elasticity | Managed capacity and supported autoscaling options help absorb changing connection counts and message volumes. Capacity planning, tier limits and scale-out timing still matter. [Azure Web PubSub autoscaling](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-scale-autoscale) |
+| Loose coupling and reliability options | Publishers send events to a broker without tracking individual subscribers. Durable messaging services can retain messages for offline consumers and offer acknowledgments, retries and dead-letter handling. Live messaging services such as Azure Web PubSub offer reliable client protocols for temporary disruptions. [Google Cloud Pub/Sub](https://docs.cloud.google.com/pubsub/docs/pubsub-basics) · [Dead-letter topics](https://docs.cloud.google.com/pubsub/docs/dead-letter-topics) · [Azure reliable clients](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/howto-develop-reliable-clients) |
+| Faster time to market | Managed authentication integrations, group routing, monitoring, reconnect helpers and regional deployment options can reduce custom engineering. Protocol fallback and ordering guarantees depend on the chosen product. |
+| Language-agnostic integration | Web, mobile and backend services can exchange events using supported SDKs and protocols while evolving independently. Azure Web PubSub supports standard WebSocket connections and richer service-specific subprotocols. |
+
+### Cons
+
+| Disadvantage | What it means |
+|---|---|
+| Usage-based costs | Connection capacity, message size, delivery volume and fan-out can increase the bill considerably. Azure Web PubSub charges paid capacity and meters outbound messages in 2 KB increments. [Billing model](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/concept-billing-model) |
+| Vendor lock-in | Provider-specific SDKs, authorization, group or topic routing, quotas and delivery semantics make migration more involved. |
+| Asynchronous complexity | Depending on the delivery model, messages can be missed, duplicated or reordered. Consumers need idempotent processing, version checks and appropriate recovery logic. End-to-end testing must cover publish failures and reconnections. |
+| Additional network latency | Sending events through a remote broker adds a network hop. Durable storage, replication and regional routing can add further delay where applicable. Actual latency depends on the workload and deployment topology. |
+| Reduced infrastructure control | Provider limits constrain network tuning, protocol behavior, deployment regions and data residency. Applications depend on the availability of both the broker and their own backend. |
+
+### Connection ownership and application responsibility
+
 | Technique | Connection ownership in these demos | Subscription and event routing | Recovery responsibility |
 |---|---|---|---|
 | Short polling | Ordinary HTTP requests to the API | Requests per order, every two seconds | Poll again and compare versions |
@@ -201,14 +238,22 @@ It checks matching order updates, ignored stale and unrelated messages, fresh to
 
 With 1,000 clients tracking three orders each, the two-second short-polling example makes about 1,500 HTTP requests/second. The 25-second long-polling example has about 3,000 pending waits and approximately 120 idle completions/second. The raw WebSockets and Web PubSub examples each hold about 3,000 client sockets, while the SignalR example shares 1,000 logical connections across 3,000 group memberships. For Web PubSub, the connections live at the broker, so the API serves order commands, token negotiation and publish requests.
 
-- **Scaling:** Web PubSub manages connection capacity and group fan-out. The application still needs durable shared order state and reliable publishing when scaled across instances.
-- **Delivery:** The managed service accepting a group message does not prove every client received it. This app recovers the latest snapshot after reconnecting and ignores older or duplicate versions.
-- **Protocol:** The demo uses standard WebSocket JSON messages. Web PubSub also offers service-specific subprotocols for richer client behavior. SignalR provides hub invocation and negotiated transports.
-- **Latency and availability:** The publish call adds a network hop to the managed service. API availability, broker availability and client networking all affect end-to-end updates.
-- **Vendor coupling:** Azure token generation, group delivery, RBAC and quotas are service-specific. The publisher and access-service interfaces isolate those dependencies from the order model and HTTP commands.
-- **Operational cost:** Connection capacity, broker output traffic, hosting and telemetry must be monitored. A durable outbox would be needed for reliable recovery from failed publishes.
+### How this demo handles delivery and recovery
+
+- Azure Web PubSub manages the client sockets and group fan-out. The API owns order state, token negotiation, authorization decisions and publishing.
+- The demo uses standard WebSocket JSON messages. A successful publish indicates service acceptance. Clients obtain a fresh access URL and retrieve the latest snapshot after reconnecting, ignoring stale or duplicate versions.
+- Azure Web PubSub also supports reliable subprotocols for recovering messages during temporary connection interruptions. Durable replay for offline consumers and guaranteed recovery from failed publishes require additional persistent messaging and application state, such as a durable outbox.
+- The publisher and access-service interfaces isolate Azure-specific dependencies from the order model and HTTP commands.
 
 See [Web PubSub client protocols](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/concept-client-protocols), [Web PubSub group concepts](https://learn.microsoft.com/en-us/azure/azure-web-pubsub/key-concepts) and [managed SignalR versus Web PubSub](https://learn.microsoft.com/en-us/azure/azure-signalr/signalr-resource-faq).
+
+### When to use managed Pub/Sub
+
+- Live notifications, dashboards, collaborative applications and large fan-out workloads where a managed WebSocket service simplifies connection operations.
+- Asynchronous microservice integration and event-driven workflows where a durable messaging service provides retention and retry semantics.
+- Teams that need to ship quickly or serve multiple regions using provider-supported infrastructure.
+
+Consider self-hosted Redis Pub/Sub or [raw WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md) for custom live messaging, predictable high throughput or tighter control of network latency. Kafka can support durable event streams when retention and replay are required. Compare total operating cost, delivery guarantees and measured latency before choosing managed or self-hosted infrastructure.
 
 ## Azure infrastructure
 
